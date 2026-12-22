@@ -35,23 +35,40 @@ local numColumns = GAMESTATE:GetCurrentStyle():ColumnsPerPlayer()
 local style = GAMESTATE:GetCurrentStyle(player)
 local isRoutine = style:GetStyleType() == "StyleType_TwoPlayersSharedSides"
 local width = style:GetWidth(player)
+local colWidth = width / numColumns
 
--- Player:GetColumnCues() already reflects NoteData transforms/turns (Mirror, Left,
--- Right, Shuffle, NoMines, course/chart attacks, etc.), but Flip and Invert are
--- visual ArrowEffects and still need column remapping.
-local GetVisualColumnMapping = function(player)
-	local po = GAMESTATE:GetPlayerState(player):GetCurrentPlayerOptions()
-	local flip = po:Flip() > 0
-	local invert = po:Invert() > 0
+local receptorYStandard = THEME:GetMetric("Player", "ReceptorArrowsYStandard")
+local receptorYReverse = THEME:GetMetric("Player", "ReceptorArrowsYReverse")
+local noteFieldMiddle = (receptorYStandard + receptorYReverse) / 2
+local yReverseOffset = receptorYReverse - receptorYStandard
+local baseLaneHeight = _screen.h - 80
+local fadeTime = 0.15
 
-	-- Combining flip and invert results in unusual spacing so ignore it.
-	if flip and invert then
+-- Legacy fallback mapping for older ITGmania builds without Player:GetColumnCues().
+-- Applies only NoteData turn mods; visual Flip/Invert are handled by ArrowEffects.GetXPos().
+local GetNoteDataColumnMapping = function(player)
+	local po = GAMESTATE:GetPlayerState(player):GetPlayerOptions("ModsLevel_Preferred")
+
+	local shuffle = po:Shuffle() or po:SoftShuffle() or po:SuperShuffle() or po:HyperShuffle()
+	local notes_inserted = (po:Wide() or po:Skippy() or po:Quick() or po:Echo() or
+		po:BMRize() or po:Stomp() or po:Big() or po:Mines())
+	local notes_removed = (po:Little() or po:NoMines() or po:NoHolds() or po:NoStretch() or
+		po:NoHands() or po:NoJumps() or po:NoFakes() or
+		po:NoLifts() or po:NoQuads() or po:NoRolls())
+
+	if shuffle or notes_inserted or notes_removed or po:Backwards() then
 		return nil
 	end
 
-	-- Only support flip/invert in modes with 4 or 8 columns.
+	local left = po:Left()
+	local right = po:Right()
+	local mirror = po:Mirror()
+	local udmirror = po:UDMirror()
+	local lrmirror = po:LRMirror()
+	local has_turn = left or right or mirror or udmirror or lrmirror
+
 	if numColumns ~= 4 and numColumns ~= 8 then
-		if not (flip or invert) then
+		if not has_turn then
 			return range(numColumns)
 		else
 			return nil
@@ -60,12 +77,24 @@ local GetVisualColumnMapping = function(player)
 
 	local column_mapping = {1, 2, 3, 4}
 
-	if flip then
+	if left then
+		column_mapping = {column_mapping[2], column_mapping[4], column_mapping[1], column_mapping[3]}
+	end
+
+	if right then
+		column_mapping = {column_mapping[3], column_mapping[1], column_mapping[4], column_mapping[2]}
+	end
+
+	if mirror then
 		column_mapping = {column_mapping[4], column_mapping[3], column_mapping[2], column_mapping[1]}
 	end
 
-	if invert then
-		column_mapping = {column_mapping[2], column_mapping[1], column_mapping[4], column_mapping[3]}
+	if udmirror then
+		column_mapping = {column_mapping[1], column_mapping[3], column_mapping[2], column_mapping[4]}
+	end
+
+	if lrmirror then
+		column_mapping = {column_mapping[4], column_mapping[2], column_mapping[3], column_mapping[1]}
 	end
 
 	if numColumns == 8 then
@@ -73,7 +102,11 @@ local GetVisualColumnMapping = function(player)
 			column_mapping[4+i] = column_mapping[i] + 4
 		end
 
-		if flip then
+		local swapCount = 0
+		if mirror then swapCount = swapCount + 1 end
+		if lrmirror then swapCount = swapCount + 1 end
+
+		if swapCount % 2 == 1 then
 			for i=1,4 do
 				column_mapping[i] = column_mapping[i] + 4
 				column_mapping[i+4] = column_mapping[i+4] - 4
@@ -84,15 +117,18 @@ local GetVisualColumnMapping = function(player)
 	return column_mapping
 end
 
-local yOffset = 80
-local reverseOffset = THEME:GetMetric("Player", "ReceptorArrowsYReverse")
-local fadeTime = 0.15
+local playerActor = nil
+local fieldAF = nil
+local columnFrames = {}
+local columnFlashes = {}
+local countdownFrame = nil
+local countdownText = nil
+local activeCountdownCol = 1
+
 local curIndex = 1
 local updatedFirstTime = false
 local breakTime = 0
-local text = nil
 
-local playerActor = nil
 local hasInitialized = false
 local usingPlayerCues = false
 local fallbackMapping = nil
@@ -118,33 +154,33 @@ local ResolvePlayerActor = function()
 	return playerActor
 end
 
-local StopAllFlashes = function(self)
-	for columnIndex = 1, numColumns do
-		local colFrame = self:GetChild("Column" .. columnIndex)
-		if colFrame then
-			local flash = colFrame:GetChild("ColumnFlash")
-			if flash then
-				flash:stoptweening():diffuse(0, 0, 0, 0)
-			end
+local StopAllFlashes = function()
+	for c = 1, numColumns do
+		if columnFlashes[c] then
+			columnFlashes[c]:stoptweening():diffuse(0, 0, 0, 0)
 		end
 	end
-	if text ~= nil then
-		text:stoptweening():diffuse(0, 0, 0, 0)
+	if countdownText ~= nil then
+		countdownText:stoptweening():diffuse(0, 0, 0, 0)
 	end
 	breakTime = 0
 	activeCueCols = nil
 	activeCueEndTime = nil
 end
 
+local MapColumn = function(colNum)
+	if usingPlayerCues then
+		return colNum
+	end
+	return fallbackMapping and fallbackMapping[colNum] or nil
+end
+
 local BuildCueColsMap = function(cue)
 	local mapped = {}
 	if cue == nil or cue.columns == nil then return mapped end
 
-	local mapping = usingPlayerCues and GetVisualColumnMapping(player) or fallbackMapping
-	if mapping == nil then return mapped end
-
 	for col_mine in ivalues(cue.columns) do
-		local col = mapping[col_mine.colNum]
+		local col = MapColumn(col_mine.colNum)
 		if col and col >= 1 and col <= numColumns then
 			mapped[col] = col_mine.isMine and true or false
 		end
@@ -163,31 +199,50 @@ local SameCueCols = function(a, b)
 	return true
 end
 
-local TriggerCue = function(self, cue, scaledDuration, cueEndTime)
+local TriggerCue = function(cue, scaledDuration, cueEndTime)
 	-- Make sure there's still something to display after any potential scaling.
 	if scaledDuration <= 2 * fadeTime then return end
 
 	local newCols = BuildCueColsMap(cue)
-	local hasAny = false
+	local firstCol = nil
+
+	-- Clear any columns that were flashing from a superseded cue.
+	if activeCueCols then
+		for col, _ in pairs(activeCueCols) do
+			if newCols[col] == nil and columnFlashes[col] then
+				columnFlashes[col]:stoptweening():diffuse(0, 0, 0, 0)
+			end
+		end
+	end
 
 	for col = 1, numColumns do
 		local isMine = newCols[col]
-		if isMine ~= nil then
-			hasAny = true
-			self:GetChild("Column" .. col):GetChild("ColumnFlash"):playcommand("Flash", {
+		if isMine ~= nil and columnFlashes[col] then
+			if firstCol == nil then firstCol = col end
+			columnFlashes[col]:playcommand("Flash", {
 				duration=scaledDuration,
 				isMine=isMine
 			})
 		end
 	end
 
-	if hasAny then
+	if scaledDuration >= 5 and countdownText ~= nil and firstCol ~= nil then
+		activeCountdownCol = firstCol
+		breakTime = scaledDuration
+		countdownText:stoptweening()
+			:decelerate(fadeTime)
+			:diffuse(Color.White)
+			:settext(round(scaledDuration, 1))
+			:playcommand("UpdateBreak")
+	end
+
+	if firstCol ~= nil then
 		activeCueCols = newCols
 		activeCueEndTime = cueEndTime
 	end
 end
 
-local LoadColumnCues = function(self, resyncToCurTime)
+local LoadColumnCues = function(resyncToCurTime)
 	playerState = GAMESTATE:GetPlayerState(player)
 	local pActor = ResolvePlayerActor()
 
@@ -197,7 +252,7 @@ local LoadColumnCues = function(self, resyncToCurTime)
 		columnCues = ParsePlayerColumnCues(pActor)
 	else
 		usingPlayerCues = false
-		fallbackMapping = GetColumnMapping(player)
+		fallbackMapping = GetNoteDataColumnMapping(player)
 		if fallbackMapping == nil then
 			columnCues = {}
 		else
@@ -207,7 +262,7 @@ local LoadColumnCues = function(self, resyncToCurTime)
 	end
 
 	if not resyncToCurTime then
-		StopAllFlashes(self)
+		StopAllFlashes()
 		curIndex = 1
 		updatedFirstTime = false
 		return
@@ -240,9 +295,9 @@ local LoadColumnCues = function(self, resyncToCurTime)
 				local newCols = BuildCueColsMap(cue)
 				local sameEndTime = activeCueEndTime ~= nil and math.abs(activeCueEndTime - endTime) <= 0.01
 				if not (SameCueCols(activeCueCols, newCols) and sameEndTime) then
-					StopAllFlashes(self)
+					StopAllFlashes()
 					local remaining = (endTime - curTime) / rate
-					TriggerCue(self, cue, remaining, endTime)
+					TriggerCue(cue, remaining, endTime)
 				end
 				curIndex = curIndex + 1
 			end
@@ -251,11 +306,97 @@ local LoadColumnCues = function(self, resyncToCurTime)
 	end
 
 	if not foundActiveCue and activeCueCols ~= nil then
-		StopAllFlashes(self)
+		StopAllFlashes()
+	end
+end
+
+local UpdateTransform = function(outerAF)
+	if not fieldAF then return end
+	playerState = GAMESTATE:GetPlayerState(player)
+	local pActor = ResolvePlayerActor()
+	local opts = playerState:GetCurrentPlayerOptions()
+
+	local tilt = opts:Tilt()
+	local skew = opts:Skew()
+	local mini = opts:Mini()
+
+	local reverseCol0 = (opts:GetReversePercentForColumn(0) or 0) > 0.5
+	local reverseMult = reverseCol0 and -1 or 1
+
+	local parent = outerAF:GetParent()
+	local parentX = parent and parent:GetX() or 0
+	local parentY = parent and parent:GetY() or 0
+	local playerX = pActor and pActor:GetX() or GetNotefieldX(player)
+	local playerY = pActor and pActor:GetY() or (_screen.cy + parentY)
+	local centerY = playerY + noteFieldMiddle
+
+	-- Match Player::PushPlayerMatrix (Player.cpp)
+	local vanishX = scale(skew, 0.1, 1.0, playerX, _screen.cx)
+	outerAF:vanishpoint(vanishX, centerY)
+
+	-- Match Player::PlayerNoteFieldPositioner (Player.cpp)
+	local tiltDegrees = scale(tilt, -1.0, 1.0, 30.0, -30.0) * reverseMult
+	local miniZoom = scale(mini, 0.0, 1.0, 1.0, 0.5)
+	local zoom = miniZoom
+	local yOffset
+	if tilt > 0 then
+		zoom = zoom * scale(tilt, 0.0, 1.0, 1.0, 0.9)
+		yOffset = scale(tilt, 0.0, 1.0, 0.0, -45.0) * reverseMult
+	else
+		zoom = zoom * scale(tilt, 0.0, -1.0, 1.0, 0.9)
+		yOffset = scale(tilt, 0.0, -1.0, 0.0, -20.0) * reverseMult
+	end
+
+	if math.abs(zoom) < 0.01 then
+		fieldAF:visible(false)
+		return
+	end
+	fieldAF:visible(true)
+
+	fieldAF:xy(playerX - parentX, (playerY - parentY) + noteFieldMiddle + yOffset)
+	local oitgZoom = pActor and pActor.get_oitg_zoom_mode and pActor:get_oitg_zoom_mode()
+	if oitgZoom then
+		fieldAF:zoomx(zoom):zoomy(zoom)
+	else
+		fieldAF:zoom(zoom)
+	end
+	fieldAF:rotationx(tiltDegrees)
+
+	local tiltScale = 1.0 + 0.5 * math.min(math.abs(tilt), 2.0)
+	local heightScale = tiltScale / math.max(math.abs(miniZoom), 0.25)
+
+	local tiny = opts:Tiny() or 0
+	local colScale = math.min(math.pow(0.5, tiny), 1.0)
+	local quadWidth = colWidth * colScale
+
+	for c = 1, numColumns do
+		local rx = ArrowEffects.GetXPos(playerState, c, 0)
+		local ry = ArrowEffects.GetYPos(playerState, c, 0, yReverseOffset)
+		local rz = ArrowEffects.GetZPos(playerState, c, 0)
+		local isRev = (opts:GetReversePercentForColumn(c - 1) or 0) > 0.5
+
+		-- Apply per-frame transforms to the untweened wrapper ActorFrame so active
+		-- diffuse/sleep tweens on ColumnFlash never delay geometry updates.
+		local frame = columnFrames[c]
+		if frame then
+			frame:zoomx(colScale):zoomy(heightScale)
+			if isRev then
+				frame:xy(rx, ry + quadWidth / 2):z(rz):rotationz(180)
+			else
+				frame:xy(rx, ry - quadWidth / 2):z(rz):rotationz(0)
+			end
+		end
+
+		if countdownFrame and c == activeCountdownCol then
+			local textY = isRev and (ry - quadWidth * 1.25) or (ry + quadWidth * 1.25)
+			countdownFrame:xy(rx, textY):z(rz)
+		end
 	end
 end
 
 local Update = function(self, delta)
+	UpdateTransform(self)
+
 	local topScreen = SCREENMAN:GetTopScreen()
 	if topScreen and topScreen.IsPaused and topScreen:IsPaused() then return end
 
@@ -285,103 +426,33 @@ local Update = function(self, delta)
 			-- It's hard to handle that case since we don't exactly know when a file will apply a rate mod.
 			local rate = SL.Global.ActiveModifiers.MusicRate
 			local scaledDuration = duration / rate
-			TriggerCue(self, columnCue, scaledDuration, endTime)
+			TriggerCue(columnCue, scaledDuration, endTime)
 			curIndex = curIndex + 1
 		end
 	end
 end
 
-local af = Def.ActorFrame{
+local fieldChildren = Def.ActorFrame{
+	Name="ColumnCuesField",
 	InitCommand=function(self)
-		self:xy( GetNotefieldX(player), yOffset)
-		local zoom_factor = 1 - scale( mods.Mini:gsub("%%","")/100, 0, 2, 0, 1)
-		self:zoomx( zoom_factor )
-		self:queuecommand("SetUpdate")
-	end,
-	OnCommand=function(self)
-		hasInitialized = true
-		ResolvePlayerActor()
-		LoadColumnCues(self, false)
-	end,
-	SetUpdateCommand=function(self)
-		self:SetUpdateFunction(Update)
-	end,
-	DoneLoadingNextSongMessageCommand=function(self)
-		-- In ScreenGameplay::Init, DoneLoadingNextSong fires before OnCommand
-		-- while ScreenGameplay is still initializing; OnCommand handles song 1.
-		if hasInitialized then
-			LoadColumnCues(self, false)
-		end
-	end,
-	NoteDataTransformedMessageCommand=function(self, params)
-		if params and params.Player == player and hasInitialized then
-			LoadColumnCues(self, true)
-		end
-	end,
-	PlayingCommand=function(self)
-		StopAllFlashes(self)
-		LoadColumnCues(self, true)
+		fieldAF = self
 	end,
 }
 
-local IsReversedColumn = function(player, columnIndex)
-	local columns = {}
-	for i=1, numColumns do
-		columns[#columns + 1] = false
-	end
-
-	local opts = GAMESTATE:GetPlayerState(player):GetCurrentPlayerOptions()
-	if opts:Reverse() == 1 then
-		for column,val in ipairs(columns) do
-			columns[column] = not val
-		end
-	end
-
-	if opts:Alternate() == 1 then
-		for column,val in ipairs(columns) do
-			if column % 2 == 0 then
-				columns[column] = not val
-			end
-		end
-	end
-
-	if opts:Split() == 1 then
-		for column,val in ipairs(columns) do
-			if column > numColumns / 2 then
-				columns[column] = not val
-			end
-		end
-	end
-
-	if opts:Cross() == 1 then
-		local firstChunk = numColumns / 4
-		local lastChunk = numColumns - firstChunk
-		for column,val in ipairs(columns) do
-			if column > firstChunk and column <= lastChunk then
-				columns[column] = not val
-			end
-		end
-	end
-
-	return columns[columnIndex]
-end
-
-for columnIndex=1,numColumns do
-	af[#af+1] = Def.ActorFrame{
-		Name="Column"..columnIndex,
+for columnIndex = 1, numColumns do
+	fieldChildren[#fieldChildren + 1] = Def.ActorFrame{
+		Name="Column" .. columnIndex,
+		InitCommand=function(self)
+			columnFrames[columnIndex] = self
+		end,
 		Def.Quad{
 			Name="ColumnFlash",
 			InitCommand=function(self)
-				self:diffuse(0,0,0,0)
-					:x((columnIndex - (numColumns/2 + 0.5)) * (width/numColumns))
+				columnFlashes[columnIndex] = self
+				self:diffuse(0, 0, 0, 0)
 					:vertalign(top)
-					:setsize(width/numColumns, _screen.h - yOffset)
+					:setsize(colWidth, baseLaneHeight)
 					:fadebottom(0.333)
-
-				if IsReversedColumn(player, columnIndex) then
-					self:rotationz(180)
-					self:y(yOffset * 2 + reverseOffset + (width/numColumns)/2)
-				end
 			end,
 			FlashCommand=function(self, params)
 				local flashDuration = params.duration
@@ -396,60 +467,80 @@ for columnIndex=1,numColumns do
 				self:stoptweening()
 					:decelerate(fadeTime)
 					:diffuse(clr)
-					:sleep(flashDuration - 2*fadeTime)
+					:sleep(flashDuration - 2 * fadeTime)
 					:accelerate(fadeTime)
-					:diffuse(0,0,0,0)
-
-				if flashDuration >= 5 then
-					breakTime = flashDuration
-					if text ~= nil then
-						text:stoptweening()
-							:x((columnIndex - (numColumns/2 + 0.5)) * (width/numColumns))
-							:decelerate(fadeTime)
-							:diffuse(Color.White)
-							:settext(round(flashDuration, 1))
-							:playcommand("UpdateBreak")
-					end
-				end
-			end
+					:diffuse(0, 0, 0, 0)
+			end,
 		},
-		Def.BitmapText {
-			Name="ColumnText",
-			Font=font,
-			Text="",
-			InitCommand=function(self)
-				local zoom_factor = 1 - scale( mods.Mini:gsub("%%","")/100, 0, 2, 0, 1)
-				self:zoom(0.5)
-					:zoomx(0.5/zoom_factor)
-					:diffuse(0,0,0,0)
-					:horizalign(center)
-					:x((columnIndex - (numColumns/2 + 0.5)) * (width/numColumns))
-				
-				if IsReversedColumn(player, columnIndex) then
-					self:y(260)
-				else
-					self:y(80)
-				end
-					
-				text = self
-			end,
-			UpdateBreakCommand=function(self)
-				-- if BreakTime == nil then BreakTime = 0 end
-				if breakTime > 0.5 then
-					breakTime = breakTime - 0.1
-					if breakTime > 0.5 then
-						self:sleep(0.1)
-							:settext(round(breakTime))
-							:queuecommand("UpdateBreak")
-					else
-						self:diffuse(0,0,0,0)
-					end
-				else
-					self:diffuse(0,0,0,0)
-				end
-			end,
-		}
 	}
 end
+
+fieldChildren[#fieldChildren + 1] = Def.ActorFrame{
+	Name="ColumnTextContainer",
+	InitCommand=function(self)
+		countdownFrame = self
+	end,
+	Def.BitmapText{
+		Name="ColumnText",
+		Font=font,
+		Text="",
+		InitCommand=function(self)
+			countdownText = self
+			self:zoom(0.5)
+				:diffuse(0, 0, 0, 0)
+				:horizalign(center)
+		end,
+		UpdateBreakCommand=function(self)
+			-- if BreakTime == nil then BreakTime = 0 end
+			if breakTime > 0.5 then
+				breakTime = breakTime - 0.1
+				if breakTime > 0.5 then
+					self:sleep(0.1)
+						:settext(round(breakTime))
+						:queuecommand("UpdateBreak")
+				else
+					self:diffuse(0, 0, 0, 0)
+				end
+			else
+				self:diffuse(0, 0, 0, 0)
+			end
+		end,
+	},
+}
+
+local af = Def.ActorFrame{
+	Name="ColumnCuesPerspective",
+	InitCommand=function(self)
+		self:fov(45)
+		self:queuecommand("SetUpdate")
+	end,
+	OnCommand=function(self)
+		hasInitialized = true
+		ArrowEffects.Update()
+		ResolvePlayerActor()
+		LoadColumnCues(false)
+		UpdateTransform(self)
+	end,
+	SetUpdateCommand=function(self)
+		self:SetUpdateFunction(Update)
+	end,
+	DoneLoadingNextSongMessageCommand=function(self)
+		-- In ScreenGameplay::Init, DoneLoadingNextSong fires before OnCommand
+		-- while ScreenGameplay is still initializing; OnCommand handles song 1.
+		if hasInitialized then
+			LoadColumnCues(false)
+		end
+	end,
+	NoteDataTransformedMessageCommand=function(self, params)
+		if params and params.Player == player and hasInitialized then
+			LoadColumnCues(true)
+		end
+	end,
+	PlayingCommand=function(self)
+		StopAllFlashes()
+		LoadColumnCues(true)
+	end,
+	fieldChildren,
+}
 
 return af
